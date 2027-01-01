@@ -10,9 +10,11 @@ The [workflow](../.github/workflows/build.yml) cross-compiles on Linux, with the
 
 | Trigger | Result |
 |---|---|
-| Every day | A build when Telegram has a stable release that was not built yet |
-| A change in `freebsd/` or the workflow | A build of the newest stable release |
-| **Run workflow** in the Actions tab | A build of the newest stable release, or of the one entered |
+| Every day | A full build when Telegram has a new stable release, about 3 hours |
+| A change in `freebsd/` or the workflow | The quick test, a few minutes |
+| **Run workflow** in the Actions tab | A full build of the newest stable release or of the one entered, or the quick test |
+
+The quick test goes through the same steps with Telegram's real source: the patches, FreeBSD's libraries, the code generators, the settings of WebRTC and Telegram, the package, its source archive, the last check and the release text. It compiles only the files that the patches change. The small program in [`freebsd/quick`](../freebsd/quick) then takes Telegram's place. So it does not notice when one of Telegram's other files fails to compile, or when the whole program fails to link. Only a full build shows that.
 
 The package is attached to the run as an artifact, kept for 14 days. It is also published as a release only while `PUBLISH_RELEASES` in the workflow is `"true"`, and never twice for the same package version. A version that was already built is published from that build, without compiling again.
 
@@ -31,7 +33,7 @@ A build stops at its first step when one of them is missing or wrong. The log sa
 
 ## When a build fails
 
-A build that fails is tried again every day until it works.
+A daily build that fails is tried again the next day.
 
 | Message | Fix |
 |---|---|
@@ -42,6 +44,6 @@ A build that fails is tried again every day until it works.
 | A library or symbol is missing | Telegram uses something new: add its package to `depends`, or extend the patch |
 | `base.txz` cannot be downloaded | FreeBSD retired that release: update `RELEASE` and `BASE_SHA256` in `sysroot.py`, and the version in `toolchain.cmake` and `build.sh` |
 
-Telegram uses private parts of Qt, so an installed package can stop starting after FreeBSD moves to a new Qt version. It then needs a rebuild: raise the version's number in `revisions`. The same goes for a change to the patches or scripts of a version that already has a package.
+Telegram uses private parts of Qt, so an installed package can stop starting after FreeBSD moves to a new Qt version. It then needs a rebuild: raise the version's number in `revisions`, then press **Run workflow**. The same goes for a change to the patches or scripts of a version that already has a package.
 
 GitHub turns off a scheduled workflow after 60 days without repository activity. **Enable workflow** in the Actions tab turns it on again.

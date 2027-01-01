@@ -3,10 +3,14 @@ name: FreeBSD package
 # Builds Telegram Desktop's newest stable release as a FreeBSD 15 amd64 package, cross-compiled
 # on Linux. The source comes from github.com/telegramdesktop/tdesktop.
 #
-# Once a day, a build starts if there is a stable release that was not built yet. A push that
-# changes freebsd/ or this file also builds, and so does Run workflow. The package is a workflow
-# artifact. It is published as a release only while PUBLISH_RELEASES below is "true". If that
-# version was already built, the package of that build is published, without compiling again.
+# A push that changes freebsd/ or this file starts the quick test: the same steps, with a small
+# program in the place of Telegram. It takes minutes, and never publishes anything.
+#
+# The full build compiles for about three hours. It starts once a day if Telegram has a new
+# stable release, and with Run workflow. A version listed in freebsd/revisions is only built with
+# Run workflow. The package is a workflow artifact. It is published as a release only while
+# PUBLISH_RELEASES below is "true". If that version was already built, the package of that build
+# is published, without compiling again.
 #
 # Every build needs the repository's own Telegram API ID, in the secrets TDESKTOP_API_ID and
 # TDESKTOP_API_HASH.
@@ -22,6 +26,10 @@ on:
         description: "Telegram version, such as 7.5.4 (empty: the newest stable one)"
         type: string
         default: ""
+      quick:
+        description: "Only the quick test"
+        type: boolean
+        default: false
 
 # Only the job that publishes may write, and it runs no code of Telegram's.
 permissions:
@@ -29,6 +37,7 @@ permissions:
 
 env:
   PUBLISH_RELEASES: "false"
+  QUICK: ${{ github.event_name == 'push' || inputs.quick == true }}
 
 defaults:
   run:
@@ -45,7 +54,8 @@ jobs:
       version: ${{ steps.v.outputs.version }}
       url: ${{ steps.v.outputs.url }}
       sha256: ${{ steps.v.outputs.sha256 }}
-      pkgversion: ${{ steps.v.outputs.pkgversion }}
+      pkgversion: ${{ steps.d.outputs.pkgversion }}
+      quick: ${{ steps.d.outputs.quick }}
       tag: ${{ steps.v.outputs.tag }}
       artifact: ${{ steps.d.outputs.artifact }}
       build: ${{ steps.d.outputs.build }}
@@ -74,10 +84,16 @@ jobs:
       - id: d
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.v.outputs.version }}
           PKGVERSION: ${{ steps.v.outputs.pkgversion }}
           TAG: ${{ steps.v.outputs.tag }}
           NEWEST: ${{ steps.v.outputs.newest }}
         run: |
+          if [ "$QUICK" = true ]; then
+            printf '%s\n' quick=true pkgversion=0.0_1 artifact=quick-test build=true publish=false "run=$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"
+            echo "Quick test with the source of $VERSION" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit
+          fi
           artifact=telegram-desktop-$PKGVERSION-freebsd15-amd64
           # The newest build of this version on main that passed, and the newest whose files are still there.
           built=false; kept=""
@@ -91,22 +107,26 @@ jobs:
           publish=false; build=true; run=$GITHUB_RUN_ID
           if [ "$PUBLISH_RELEASES" = true ] && [ "$released" = false ] && [ "$NEWEST" = true ] && [ "$GITHUB_REF" = refs/heads/main ]; then publish=true; fi
           if [ "$publish" = true ] && [ -n "$kept" ]; then build=false; run=$kept
-          elif [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$publish" = false ] && { [ "$built" = true ] || [ "$released" = true ]; }; then build=false; fi
+          elif [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            if [ "$PKGVERSION" != "$VERSION" ]; then build=false; publish=false # a version in freebsd/revisions
+            elif [ "$publish" = false ] && { [ "$built" = true ] || [ "$released" = true ]; }; then build=false; fi
+          fi
           echo "$PKGVERSION: built=$built released=$released -> build=$build publish=$publish" | tee -a "$GITHUB_STEP_SUMMARY"
-          { echo "artifact=$artifact"; echo "build=$build"; echo "publish=$publish"; echo "run=$run"; } >> "$GITHUB_OUTPUT"
+          { echo "quick=false"; echo "pkgversion=$PKGVERSION"; echo "artifact=$artifact"; echo "build=$build"; echo "publish=$publish"; echo "run=$run"; } >> "$GITHUB_OUTPUT"
 
   build:
     needs: check
     if: needs.check.outputs.build == 'true'
     # A standard runner: free for public repositories. The larger ones are billed.
     runs-on: ubuntu-24.04
-    timeout-minutes: 350 # GitHub stops a job after 6 hours
+    timeout-minutes: ${{ needs.check.outputs.quick == 'true' && 30 || 350 }} # GitHub stops a job after 6 hours
     concurrency:
-      group: freebsd-${{ github.ref }}
-      cancel-in-progress: ${{ github.event_name == 'push' }}
+      group: ${{ needs.check.outputs.quick == 'true' && 'quick' || 'full' }}-${{ github.ref }}
+      cancel-in-progress: ${{ needs.check.outputs.quick == 'true' }}
     env:
       VERSION: ${{ needs.check.outputs.version }}
       PKGVERSION: ${{ needs.check.outputs.pkgversion }}
+      PKG_COMMIT: 8725e85fbdb16aa58c7bae9989744c6f044ebb41 # 2.5.1, branch release-2.5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -143,15 +163,21 @@ jobs:
           du -sh "$WORK/sysroot"
 
       # FreeBSD's own package tool, which also runs on Linux.
+      - id: pkg
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/pkg
+          key: pkg-${{ env.PKG_COMMIT }}
       - name: Build pkg
-        env:
-          PKG_COMMIT: 8725e85fbdb16aa58c7bae9989744c6f044ebb41 # 2.5.1, branch release-2.5
+        if: steps.pkg.outputs.cache-hit != 'true'
         run: |
           git init -q "$RUNNER_TEMP/pkg" && cd "$RUNNER_TEMP/pkg"
           git fetch -q --depth 1 https://github.com/freebsd/pkg.git "$PKG_COMMIT"
           git checkout -q --detach FETCH_HEAD
           (./configure && make -j"$(nproc)") > "$RUNNER_TEMP/pkg.log" 2>&1 || { tail -n 40 "$RUNNER_TEMP/pkg.log"; exit 1; }
-          src/pkg -v
+      - name: Check pkg
+        run: |
+          "$RUNNER_TEMP/pkg/src/pkg" -v
           echo "PKG=$RUNNER_TEMP/pkg/src/pkg" >> "$GITHUB_ENV"
 
       # Everything after the compiler, on an empty program: a mistake there shows now, not in hours.
@@ -160,7 +186,7 @@ jobs:
 
       # The compiled Telegram is kept, so that a later step that fails doesn't cost a new build.
       - id: key
-        run: echo "compiled=telegram-$VERSION-${{ hashFiles('freebsd/build.sh', 'freebsd/toolchain.cmake', 'freebsd/sysroot.py', 'freebsd/*depends', 'freebsd/*.patch', 'freebsd/hosttools/**') }}-$(sha256sum < "$WORK/deps" | cut -c1-16)" | tee -a "$GITHUB_OUTPUT"
+        run: echo "compiled=$([ "$QUICK" = true ] && echo "quick-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" || echo telegram)-$VERSION-${{ hashFiles('freebsd/build.sh', 'freebsd/toolchain.cmake', 'freebsd/sysroot.py', 'freebsd/*depends', 'freebsd/*.patch', 'freebsd/hosttools/**') }}-$(sha256sum < "$WORK/deps" | cut -c1-16)" | tee -a "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: |
@@ -197,9 +223,23 @@ jobs:
         if: steps.compiled.outputs.reuse != 'true'
         run: freebsd/build.sh host-tools
 
+      - id: rust
+        if: steps.compiled.outputs.reuse != 'true'
+        run: echo "key=$(freebsd/build.sh rust-key)" | tee -a "$GITHUB_OUTPUT"
+      - id: rust-cache
+        if: steps.compiled.outputs.reuse != 'true'
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/work/rust-out
+          key: ${{ steps.rust.outputs.key }}
       - name: Compile the Rust libraries
         if: steps.compiled.outputs.reuse != 'true'
         run: freebsd/build.sh rust
+      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        if: steps.compiled.outputs.reuse != 'true' && steps.rust-cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/work/rust-out
+          key: ${{ steps.rust.outputs.key }}
 
       # What earlier builds compiled, file by file. Saved again below, also after a failure.
       - id: ccache
@@ -207,8 +247,8 @@ jobs:
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: ${{ runner.temp }}/work/ccache
-          key: ccache-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: ccache-
+          key: ${{ needs.check.outputs.quick == 'true' && 'quick-' || '' }}ccache-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ needs.check.outputs.quick == 'true' && 'quick-' || '' }}ccache-
 
       - name: Compile WebRTC
         if: steps.compiled.outputs.reuse != 'true'
@@ -226,7 +266,7 @@ jobs:
         if: always() && steps.ccache.outcome == 'success'
         with:
           path: ${{ runner.temp }}/work/ccache
-          key: ccache-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ${{ needs.check.outputs.quick == 'true' && 'quick-' || '' }}ccache-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         if: steps.compiled.outputs.reuse != 'true'
         with:
@@ -234,6 +274,23 @@ jobs:
             ${{ runner.temp }}/work/stage
             ${{ runner.temp }}/work/stage.id
           key: ${{ steps.key.outputs.compiled }}
+
+      # In the quick test, a build that is started again has to find what was kept above.
+      - if: env.QUICK == 'true'
+        run: rm -rf "$WORK/stage" "$WORK/stage.id"
+      - if: env.QUICK == 'true'
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/work/stage
+            ${{ runner.temp }}/work/stage.id
+          key: ${{ steps.key.outputs.compiled }}
+      - name: Check that the compiled program was kept
+        if: env.QUICK == 'true'
+        env:
+          API_ID: ${{ secrets.TDESKTOP_API_ID }}
+          API_HASH: ${{ secrets.TDESKTOP_API_HASH }}
+        run: '[ "$(freebsd/build.sh reuse)" = reuse=true ]'
 
       - name: Make the package
         run: |
@@ -245,16 +302,17 @@ jobs:
           name: ${{ needs.check.outputs.artifact }}
           path: out/
           if-no-files-found: error
-          retention-days: 14
+          retention-days: ${{ needs.check.outputs.quick == 'true' && 1 || 14 }}
           compression-level: 0
 
       - name: Check the program
         run: freebsd/check-binary.py "$WORK/stage/usr/local/bin/Telegram" "$WORK/sysroot" libwebkitgtk-6.0.so
 
   publish:
+    name: ${{ needs.check.outputs.quick == 'true' && 'try the release, without publishing' || 'publish' }}
     needs: [check, build]
     # Also when the build was skipped, because an earlier one is published.
-    if: ${{ !failure() && !cancelled() && needs.check.outputs.publish == 'true' }}
+    if: ${{ !failure() && !cancelled() && (needs.check.outputs.publish == 'true' || needs.check.outputs.quick == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -268,7 +326,7 @@ jobs:
           run-id: ${{ needs.check.outputs.run }}
           github-token: ${{ github.token }}
 
-      - name: Publish the release
+      - name: ${{ needs.check.outputs.quick == 'true' && 'Show the release, without publishing' || 'Publish the release' }}
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.check.outputs.tag }}
@@ -287,5 +345,10 @@ jobs:
 
           Interactive widgets in messages, automatic updates and crash reports are off. The package was compiled automatically from Telegram's own source with the patches in this repository. The first test build of 7.6.0 was run on FreeBSD 15 and works; this build was not run before publishing. The source archive holds the exact source, under GPL-3.0 with the OpenSSL exception.
           EOF
+          if [ "$QUICK" = true ] || [ "$PUBLISH_RELEASES" != true ]; then
+            echo "Not published. It would be: Telegram Desktop $PKGVERSION for FreeBSD 15, tag $TAG"
+            cat notes.md; ls -l out
+            exit
+          fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "Telegram Desktop $PKGVERSION for FreeBSD 15" --notes-file notes.md out/*
