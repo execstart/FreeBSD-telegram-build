@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Stands in for FreeBSD's package tool in the tests: packs the same files, without pkg's own checks.
+set -euo pipefail
+case "$1" in
+    create)
+        [ "$2 $4 $6 $8" = "-M -r -p -o" ] || { echo "unexpected options: $*" >&2; exit 1; }
+        manifest=$3 stage=$5 list=$7 out=$9
+        name=$(sed -n 's/^name: //p' "$manifest")-$(sed -n 's/^version: "\(.*\)"/\1/p' "$manifest")
+        grep -q '^abi: "FreeBSD:15:amd64"$' "$manifest"
+        grep -q . "$list"
+        while read -r f; do [ -e "$stage$f" ] || { echo "not in the package folder: $f" >&2; exit 1; }; done < "$list"
+        tar --zstd -cf "$out/$name.pkg" -C "$(dirname "$manifest")" "$(basename "$manifest")" -C "$stage" .
+        ;;
+    info) tar --zstd -tf "${*: -1}" ;;
+    *) echo "unexpected: $*" >&2; exit 1 ;;
+esac

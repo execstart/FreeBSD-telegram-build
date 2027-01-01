@@ -10,15 +10,24 @@ The [workflow](../.github/workflows/build.yml) cross-compiles on Linux, with the
 
 | Trigger | Result |
 |---|---|
-| Every day | A full build when Telegram has a new stable release, about 3 hours |
-| A change in `freebsd/` or the workflow | The quick test, a few minutes |
-| **Run workflow** in the Actions tab | A full build of the newest stable release or of the one entered, or the quick test |
-
-The quick test goes through the same steps with Telegram's real source: the patches, FreeBSD's libraries, the code generators, the settings of WebRTC and Telegram, the package, its source archive, the last check and the release text. It compiles only the files that the patches change. The small program in [`freebsd/quick`](../freebsd/quick) then takes Telegram's place. So it does not notice when one of Telegram's other files fails to compile, or when the whole program fails to link. Only a full build shows that.
+| Every day | A build when Telegram has a new stable release, about 3 hours |
+| **Run workflow** in the Actions tab | A build of the newest stable release, or of the one entered |
+| A change in `freebsd/` or the workflows | Only the [test](../.github/workflows/test.yml), about a minute |
 
 The package is attached to the run as an artifact, kept for 14 days. It is also published as a release only while `PUBLISH_RELEASES` in the workflow is `"true"`, and never twice for the same package version. A version that was already built is published from that build, without compiling again.
 
 The packaging is tried on an empty program before anything is compiled. GitHub's free cache keeps the compiled Telegram and every compiled file, so a build that is started again after a failure only does what is left.
+
+## The test
+
+`test/run.sh` checks the steps of the build without compiling anything. Small stand-in files take the place of Telegram and its libraries:
+
+- the scripts and workflows have no mistakes, and every file they use exists
+- the patches fit the source that the next build would use
+- FreeBSD still has every package that is needed
+- the package, the source archive, the last check and the release text work, without publishing
+
+It can't tell whether Telegram compiles and links, or whether the package starts on FreeBSD. Only a build shows that.
 
 ## Telegram API ID
 
@@ -44,6 +53,6 @@ A daily build that fails is tried again the next day.
 | A library or symbol is missing | Telegram uses something new: add its package to `depends`, or extend the patch |
 | `base.txz` cannot be downloaded | FreeBSD retired that release: update `RELEASE` and `BASE_SHA256` in `sysroot.py`, and the version in `toolchain.cmake` and `build.sh` |
 
-Telegram uses private parts of Qt, so an installed package can stop starting after FreeBSD moves to a new Qt version. It then needs a rebuild: raise the version's number in `revisions`, then press **Run workflow**. The same goes for a change to the patches or scripts of a version that already has a package.
+Telegram uses private parts of Qt, so an installed package can stop starting after FreeBSD moves to a new Qt version. It then needs a rebuild: raise the version's number in `revisions` and press **Run workflow**. The same goes for a change to the patches or scripts of a version that already has a package.
 
 GitHub turns off a scheduled workflow after 60 days without repository activity. **Enable workflow** in the Actions tab turns it on again.

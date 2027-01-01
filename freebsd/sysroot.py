@@ -2,6 +2,7 @@
 """Builds the FreeBSD folder that Telegram is compiled against, on Linux.
 
 usage: sysroot.py <sysroot folder> <deps file>
+       sysroot.py --check     only looks whether FreeBSD has every package that is needed
 
 FreeBSD's base system is checked against the SHA-256 below. It holds the fingerprints of the
 keys that FreeBSD signs its packages with; the package list is checked with those, and each
@@ -97,6 +98,22 @@ def unpack(package, root):
             t.extract(m, root, filter="tar")
 
 
+def read_index(listing):
+    index = {}
+    for line in listing.splitlines():
+        p = json.loads(line)
+        index.setdefault(p["name"], p)
+    if absent := [n for n in wanted() if n not in index]:
+        sys.exit(f"::error::not in FreeBSD's package repository: {' '.join(absent)}")
+    return index
+
+
+def check():
+    with tarfile.open(fileobj=io.BytesIO(unzstd(download(REPO + "packagesite.pkg")))) as t:
+        index = read_index(t.extractfile("packagesite.yaml").read())
+    print(f"ok: FreeBSD has all {len(wanted())} packages, with Qt {index['qt6-base']['version']}")
+
+
 def main(root, deps_file):
     root = pathlib.Path(root).resolve()
     root.mkdir(parents=True)
@@ -112,17 +129,12 @@ def main(root, deps_file):
 
     with tarfile.open(fileobj=io.BytesIO(unzstd(download(REPO + "packagesite.pkg")))) as t:
         listing = verify_index(t, trusted_fingerprints(root / "usr/share/keys/pkg/trusted"))
-    index = {}
-    for line in listing.splitlines():
-        p = json.loads(line)
-        index.setdefault(p["name"], p)
+    index = read_index(listing)
     with open(deps_file, "w") as f:
         for n, p in index.items():
             f.write(f'  "{n}": {{origin: "{p["origin"]}", version: "{p["version"]}"}}\n')
 
     names, todo = set(), wanted()
-    if absent := [n for n in todo if n not in index]:
-        sys.exit(f"::error::not in FreeBSD's package repository: {' '.join(absent)}")
     while todo:
         n = todo.pop()
         if n not in names and not SKIP.search(n):
@@ -142,4 +154,4 @@ def main(root, deps_file):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    check() if sys.argv[1:] == ["--check"] else main(*sys.argv[1:])

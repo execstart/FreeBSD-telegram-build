@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
 # One step of the build, in the order of the list at the end. Everything goes into $WORK,
 # where sysroot.py has put "sysroot" and "deps" before the third step.
-#
-# With QUICK=true, WebRTC and Telegram are configured and installed for real, but only the files
-# that the FreeBSD patches change are compiled, and the program in quick/ takes Telegram's place.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 : "${WORK:?the folder to work in}"
@@ -11,7 +8,6 @@ mkdir -p "$WORK"
 cmake=/usr/bin/cmake # Ubuntu's, as GitHub's image has a newer one
 local=$WORK/sysroot/usr/local
 src=$WORK/tdesktop
-quick=${QUICK:-false}
 pins=$src/Telegram/build/docker/centos_env/Dockerfile
 export PATH="$WORK/bin:$PATH"
 # Keeps every compiled file, so that a build that is started again only compiles what changed.
@@ -42,17 +38,6 @@ logged() {
         exit 1
     fi
     echo "$(basename "$log" .log): $(((SECONDS - begin) / 60)) min $(((SECONDS - begin) % 60)) s"
-}
-
-# The files of a ninja folder that are compiled from the sources that a patch changes.
-patched_objects() { # patched_objects <patch> <ninja folder>
-    local targets sources source found
-    targets=$(ninja -C "$2" -t targets all)
-    sources=$(sed -nE 's#^[+]{3} b/(.*[.](cpp|cc))$#\1#p' "$1")
-    while read -r source; do
-        found=$(grep -oE "^[^ ]*/$(basename "$source")[.]o: " <<<"$targets") || fail "nothing compiles $source" >&2
-        echo "${found//: /}"
-    done <<<"$sources"
 }
 
 # The commit of a library that this Telegram is built with upstream.
@@ -151,22 +136,8 @@ host_tools() {
     "$tools/moc" -v
 }
 
-# Changes with everything that the Rust libraries depend on.
-rust_key() {
-    echo "rust-$({
-        declare -f rust_build source_
-        cat "$pins" "$src"/Telegram/ThirdParty/patches/tdesktop_rust/Cargo.* "$src/Telegram/ThirdParty/patches/wallet-engine.patch"
-        rustc --version
-    } | sha256sum | cut -c1-16)"
-}
-
 rust() {
-    [ -e "$WORK/rust-out" ] || rust_build
-    cp -R "$WORK/rust-out/." "$local/"
-}
-
-rust_build() {
-    local compiler out=target/x86_64-unknown-freebsd/release name into=$WORK/rust-out
+    local compiler out=target/x86_64-unknown-freebsd/release name
     mkdir -p "$WORK/bin"
     for compiler in clang clang++; do
         printf '#!/bin/sh\nexec %s-19 --target=x86_64-unknown-freebsd15.1 --sysroot=%s --ld-path=/usr/bin/ld.lld-19 "$@"\n' \
@@ -178,30 +149,19 @@ rust_build() {
 
     cd "$WORK/rust/tdesktop_rust"
     logged rust cargo rustc --locked --lib --release --target x86_64-unknown-freebsd --crate-type staticlib --crate-type cdylib
-    mkdir -p "$into/lib" "$into/include"/{tlottie,wallet_engine,tinyasr,tinylid,tmath,tmarkdown}
-    cp "$out/libtdesktop_rust.a" "$into/lib/"
-    for name in tlottie tinyasr tinylid tmath tmarkdown; do cp "../$name/include/$name.h" "$into/include/$name/"; done
-    cp -R ../tmath/replay/. "$into/include/tmath/"
+    mkdir -p "$local/include"/{tlottie,wallet_engine,tinyasr,tinylid,tmath,tmarkdown}
+    cp "$out/libtdesktop_rust.a" "$local/lib/"
+    for name in tlottie tinyasr tinylid tmath tmarkdown; do cp "../$name/include/$name.h" "$local/include/$name/"; done
+    cp -R ../tmath/replay/. "$local/include/tmath/"
     logged wallet-bindings cargo run --manifest-path ../wallet-engine/bindgen/cpp/bindgen/Cargo.toml --locked -- \
-        --library --out-dir "$into/include/wallet_engine" "$PWD/$out/libtdesktop_rust.so"
+        --library --out-dir "$local/include/wallet_engine" "$PWD/$out/libtdesktop_rust.so"
     rm -rf target ../wallet-engine/bindgen/cpp/target
 }
 
 webrtc() {
     logged configure-webrtc "$cmake" -S "$WORK/tg_owt" -B "$WORK/build-webrtc" -GNinja -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_TOOLCHAIN_FILE="$here/toolchain.cmake" -DTG_OWT_PACKAGED_BUILD=ON -DCMAKE_INSTALL_PREFIX=/usr/local
-    if [ "$quick" = true ]; then
-        local objects lib
-        objects=$(patched_objects "$here/tg_owt-freebsd.patch" "$WORK/build-webrtc")
-        mapfile -t objects <<<"$objects"
-        logged webrtc-patched ninja -k 0 -C "$WORK/build-webrtc" "${objects[@]}"
-        # Empty libraries, so that the rest can be installed.
-        grep -oE '"[^"]*\.a"' "$WORK/build-webrtc/cmake_install.cmake" | tr -d '"' | sort -u | while read -r lib; do
-            [ -e "$lib" ] || llvm-ar-19 rc "$lib"
-        done
-    else
-        logged webrtc ninja -k 0 -C "$WORK/build-webrtc"
-    fi
+    logged webrtc ninja -k 0 -C "$WORK/build-webrtc"
     DESTDIR=$WORK/sysroot logged install-webrtc "$cmake" --install "$WORK/build-webrtc"
     rm -rf "$WORK/build-webrtc"
 }
@@ -235,18 +195,7 @@ telegram() {
         fail "Telegram's build did not take the API ID"
     fi
     echo "Telegram compiles with this repository's own API ID"
-    if [ "$quick" = true ]; then
-        local objects
-        objects=$(patched_objects "$here/tdesktop-freebsd.patch" "$WORK/build-telegram")
-        mapfile -t objects <<<"$objects"
-        logged telegram-patched ninja -k 30 -C "$WORK/build-telegram" "${objects[@]}"
-        logged configure-quick "$cmake" -S "$here/quick" -B "$WORK/build-quick" -GNinja -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_TOOLCHAIN_FILE="$here/toolchain.cmake" -DTDESKTOP_API_ID="$id" -DTDESKTOP_API_HASH="$hash"
-        logged quick ninja -C "$WORK/build-quick"
-        install -D -t "$WORK/build-telegram/bin" "$WORK/build-quick/Telegram"
-    else
-        logged telegram ninja -k 30 -C "$WORK/build-telegram"
-    fi
+    logged telegram ninja -k 30 -C "$WORK/build-telegram"
     du -sh "$WORK/build-telegram"
     DESTDIR=$WORK/stage logged install-telegram "$cmake" --install "$WORK/build-telegram" --strip
     echo "$mark" > "$WORK/stage.id"
@@ -257,13 +206,12 @@ telegram() {
 case "${1:-}" in
     source) source_ ;;
     qt-key) qt_key; exit ;;
-    rust-key) rust_key; exit ;;
     reuse) reuse; exit ;;
     host-qt) host_qt ;;
     host-tools) host_tools ;;
     rust) rust ;;
     webrtc) webrtc ;;
     telegram) telegram ;;
-    *) echo "usage: build.sh source|qt-key|rust-key|reuse|host-qt|host-tools|rust|webrtc|telegram" >&2; exit 2 ;;
+    *) echo "usage: build.sh source|qt-key|reuse|host-qt|host-tools|rust|webrtc|telegram" >&2; exit 2 ;;
 esac
 echo "$1: $((SECONDS / 60)) min, $(df -h --output=avail "$WORK" | tail -n 1 | tr -d ' ') free" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"

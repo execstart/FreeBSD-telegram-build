@@ -1,0 +1,46 @@
+name: Test
+
+# Checks in about a minute that the steps of the FreeBSD build in build.yml are valid. It compiles
+# nothing and publishes nothing: small stand-in files take the place of Telegram and its libraries.
+on:
+  push:
+    branches: [main]
+    paths: ["freebsd/**", ".github/workflows/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { part: scripts, name: Scripts and workflows }
+          - { part: source, name: Patches fit Telegram's source }
+          - { part: packages, name: FreeBSD packages exist }
+          - { part: packaging, name: "Package, last check and release text" }
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Get actionlint
+        if: matrix.part == 'scripts'
+        run: |
+          curl -sSfL --retry 5 -o "$RUNNER_TEMP/actionlint.tar.gz" https://github.com/rhysd/actionlint/releases/download/v1.7.7/actionlint_1.7.7_linux_amd64.tar.gz
+          echo "023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum -c
+          mkdir "$RUNNER_TEMP/bin" && tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP/bin" actionlint
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Test
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PART: ${{ matrix.part }}
+        run: freebsd/test/run.sh "$PART"
