@@ -10,6 +10,10 @@ local=$WORK/sysroot/usr/local
 src=$WORK/tdesktop
 pins=$src/Telegram/build/docker/centos_env/Dockerfile
 export PATH="$WORK/bin:$PATH"
+# Keeps every compiled file, so that a build that is started again only compiles what changed.
+# The sloppiness is what ccache asks for with precompiled headers; nothing edits a header meanwhile.
+export CCACHE_DIR=$WORK/ccache CCACHE_MAXSIZE=3G
+export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
 
 fail() { echo "::error::$*"; exit 1; }
 
@@ -95,6 +99,9 @@ qt_version() { # of FreeBSD's package: the generators must come from the same ve
     sed -nE 's/^  "qt6-base": .*version: "([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' "$WORK/deps"
 }
 
+# Changes with everything that the build of Qt's tools depends on.
+qt_key() { echo "host-qt-$(qt_version)-$(declare -f host_qt | sha256sum | cut -c1-16)"; }
+
 host_qt() {
     local version qt=$WORK/host-qt repo
     version=$(qt_version)
@@ -159,8 +166,23 @@ webrtc() {
     rm -rf "$WORK/build-webrtc"
 }
 
+# Tells which API ID a compiled Telegram has, without giving it away.
+id_mark() { printf '%s:%s' "$API_ID" "$API_HASH" | sha256sum | cut -d ' ' -f 1; }
+
+# Whether $WORK/stage holds the Telegram of an earlier build, with today's API ID.
+reuse() {
+    "$here/check-api-id.sh" >&2
+    if [ -x "$WORK/stage/usr/local/bin/Telegram" ] && [ "$(cat "$WORK/stage.id")" = "$(id_mark)" ]; then
+        echo "reuse=true"
+    else
+        rm -rf "$WORK/stage" "$WORK/stage.id"
+        echo "reuse=false"
+    fi
+}
+
 telegram() {
     "$here/check-api-id.sh"
+    local mark; mark=$(id_mark)
     local id=$API_ID hash=$API_HASH
     unset API_ID API_HASH
     logged configure-telegram "$cmake" -S "$src" -B "$WORK/build-telegram" -GNinja -DCMAKE_BUILD_TYPE=Release \
@@ -176,17 +198,20 @@ telegram() {
     logged telegram ninja -k 30 -C "$WORK/build-telegram"
     du -sh "$WORK/build-telegram"
     DESTDIR=$WORK/stage logged install-telegram "$cmake" --install "$WORK/build-telegram" --strip
+    echo "$mark" > "$WORK/stage.id"
     rm -rf "$WORK/build-telegram"
+    ccache --show-stats
 }
 
 case "${1:-}" in
     source) source_ ;;
-    qt-version) qt_version; exit ;;
+    qt-key) qt_key; exit ;;
+    reuse) reuse; exit ;;
     host-qt) host_qt ;;
     host-tools) host_tools ;;
     rust) rust ;;
     webrtc) webrtc ;;
     telegram) telegram ;;
-    *) echo "usage: build.sh source|qt-version|host-qt|host-tools|rust|webrtc|telegram" >&2; exit 2 ;;
+    *) echo "usage: build.sh source|qt-key|reuse|host-qt|host-tools|rust|webrtc|telegram" >&2; exit 2 ;;
 esac
 echo "$1: $((SECONDS / 60)) min, $(df -h --output=avail "$WORK" | tail -n 1 | tr -d ' ') free" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"

@@ -69,7 +69,7 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: freebsd/version.sh "$VERSION" | tee -a "$GITHUB_OUTPUT"
 
-      # An artifact exists only after a build that worked, also once its files have expired. So
+      # Only a build whose every step passed counts as built, also once its files have expired. So
       # a version that fails is tried again every day, and stays red until it is fixed.
       - id: d
         env:
@@ -79,17 +79,19 @@ jobs:
           NEWEST: ${{ steps.v.outputs.newest }}
         run: |
           artifact=telegram-desktop-$PKGVERSION-freebsd15-amd64
-          artifacts="repos/$GITHUB_REPOSITORY/actions/artifacts?name=$artifact&per_page=100"
-          built=$(gh api "$artifacts" --jq '.total_count > 0')
+          # The newest build of this version on main that passed, and the newest whose files are still there.
+          built=false; kept=""
+          while read -r id expired; do
+            [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id" --jq .conclusion)" = success ] || continue
+            built=true
+            if [ "$expired" = false ]; then kept=$id; break; fi
+          done < <(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$artifact&per_page=100" \
+            --jq '.artifacts[] | select(.workflow_run.head_branch == "main") | "\(.workflow_run.id) \(.expired)"')
           released=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq "any(.[]; .ref == \"refs/tags/$TAG\")")
           publish=false; build=true; run=$GITHUB_RUN_ID
           if [ "$PUBLISH_RELEASES" = true ] && [ "$released" = false ] && [ "$NEWEST" = true ] && [ "$GITHUB_REF" = refs/heads/main ]; then publish=true; fi
-          if [ "$publish" = true ]; then
-            # The newest earlier build of this version on main that passed, if its files are still there.
-            for id in $(gh api "$artifacts" --jq '.artifacts[] | select((.expired | not) and .workflow_run.head_branch == "main") | .workflow_run.id'); do
-              if [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id" --jq .conclusion)" = success ]; then build=false; run=$id; break; fi
-            done
-          elif [ "$GITHUB_EVENT_NAME" = schedule ] && { [ "$built" = true ] || [ "$released" = true ]; }; then build=false; fi
+          if [ "$publish" = true ] && [ -n "$kept" ]; then build=false; run=$kept
+          elif [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$publish" = false ] && { [ "$built" = true ] || [ "$released" = true ]; }; then build=false; fi
           echo "$PKGVERSION: built=$built released=$released -> build=$build publish=$publish" | tee -a "$GITHUB_STEP_SUMMARY"
           { echo "artifact=$artifact"; echo "build=$build"; echo "publish=$publish"; echo "run=$run"; } >> "$GITHUB_OUTPUT"
 
@@ -109,9 +111,6 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
-          sparse-checkout: |
-            freebsd
-            .github/workflows
 
       - name: Make room
         run: |
@@ -126,7 +125,7 @@ jobs:
       - name: Install tools
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends clang-19 lld-19 llvm-19 cmake ninja-build nasm yasm \
+          sudo apt-get install -y -q --no-install-recommends clang-19 lld-19 llvm-19 cmake ninja-build ccache nasm yasm \
             pkg-config zstd libbsd-dev libarchive-dev libssl-dev zlib1g-dev libpng-dev libjpeg-dev libboost-dev libfmt-dev \
             libglib2.0-dev libglib2.0-dev-bin gobject-introspection libgirepository1.0-dev libwayland-bin
           rustup toolchain install stable --profile minimal --target x86_64-unknown-freebsd
@@ -153,53 +152,92 @@ jobs:
           git checkout -q --detach FETCH_HEAD
           (./configure && make -j"$(nproc)") > "$RUNNER_TEMP/pkg.log" 2>&1 || { tail -n 40 "$RUNNER_TEMP/pkg.log"; exit 1; }
           src/pkg -v
+          echo "PKG=$RUNNER_TEMP/pkg/src/pkg" >> "$GITHUB_ENV"
+
+      # Everything after the compiler, on an empty program: a mistake there shows now, not in hours.
+      - name: Try the packaging
+        run: freebsd/package.sh --rehearse
+
+      # The compiled Telegram is kept, so that a later step that fails doesn't cost a new build.
+      - id: key
+        run: echo "compiled=telegram-$VERSION-${{ hashFiles('freebsd/build.sh', 'freebsd/toolchain.cmake', 'freebsd/sysroot.py', 'freebsd/*depends', 'freebsd/*.patch', 'freebsd/hosttools/**') }}-$(sha256sum < "$WORK/deps" | cut -c1-16)" | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/work/stage
+            ${{ runner.temp }}/work/stage.id
+          key: ${{ steps.key.outputs.compiled }}
+      - name: Look for a Telegram that is already compiled
+        id: compiled
+        env:
+          API_ID: ${{ secrets.TDESKTOP_API_ID }}
+          API_HASH: ${{ secrets.TDESKTOP_API_HASH }}
+        run: freebsd/build.sh reuse | tee -a "$GITHUB_OUTPUT"
 
       # Qt for Linux, in FreeBSD's version: its tools generate part of the source.
       - id: qt
-        run: echo "key=host-qt-$(freebsd/build.sh qt-version)-${{ hashFiles('freebsd/build.sh') }}" | tee -a "$GITHUB_OUTPUT"
+        if: steps.compiled.outputs.reuse != 'true'
+        run: echo "key=$(freebsd/build.sh qt-key)" | tee -a "$GITHUB_OUTPUT"
       - id: cache
+        if: steps.compiled.outputs.reuse != 'true'
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: ${{ runner.temp }}/work/host-qt
           key: ${{ steps.qt.outputs.key }}
       - name: Build Qt's tools
-        if: steps.cache.outputs.cache-hit != 'true'
+        if: steps.compiled.outputs.reuse != 'true' && steps.cache.outputs.cache-hit != 'true'
         run: freebsd/build.sh host-qt
       - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
-        if: steps.cache.outputs.cache-hit != 'true'
+        if: steps.compiled.outputs.reuse != 'true' && steps.cache.outputs.cache-hit != 'true'
         with:
           path: ${{ runner.temp }}/work/host-qt
           key: ${{ steps.qt.outputs.key }}
 
       - name: Build Telegram's code generators
+        if: steps.compiled.outputs.reuse != 'true'
         run: freebsd/build.sh host-tools
 
       - name: Compile the Rust libraries
+        if: steps.compiled.outputs.reuse != 'true'
         run: freebsd/build.sh rust
 
+      # What earlier builds compiled, file by file. Saved again below, also after a failure.
+      - id: ccache
+        if: steps.compiled.outputs.reuse != 'true'
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/work/ccache
+          key: ccache-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-
+
       - name: Compile WebRTC
+        if: steps.compiled.outputs.reuse != 'true'
         run: freebsd/build.sh webrtc
 
       - name: Compile Telegram
+        if: steps.compiled.outputs.reuse != 'true'
+        timeout-minutes: 290 # leaves time to save what was compiled
         env:
           API_ID: ${{ secrets.TDESKTOP_API_ID }}
           API_HASH: ${{ secrets.TDESKTOP_API_HASH }}
         run: freebsd/build.sh telegram
 
+      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        if: always() && steps.ccache.outcome == 'success'
+        with:
+          path: ${{ runner.temp }}/work/ccache
+          key: ccache-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        if: steps.compiled.outputs.reuse != 'true'
+        with:
+          path: |
+            ${{ runner.temp }}/work/stage
+            ${{ runner.temp }}/work/stage.id
+          key: ${{ steps.key.outputs.compiled }}
+
       - name: Make the package
-        env:
-          ABI: FreeBSD:15:amd64
-          OSVERSION: "1500000"
         run: |
-          licenses=$WORK/stage/usr/local/share/licenses/telegram-desktop-$PKGVERSION
-          mkdir -p "$licenses" && cp "$WORK/tdesktop/LICENSE" "$WORK/tdesktop/LEGAL" "$licenses/"
-          PKG="$RUNNER_TEMP/pkg/src/pkg" DEPS_FILE="$WORK/deps" sh freebsd/make-pkg.sh "$WORK/stage" "$PKGVERSION" out
-          "$RUNNER_TEMP/pkg/src/pkg" info -d -l -F "out/telegram-desktop-$PKGVERSION.pkg"
-          # The exact source and the build files, which the GPL asks to be offered with the package.
-          tar -cf - --exclude=.git --transform "s|^\./|telegram-desktop-$PKGVERSION/|" \
-            -C "$WORK" ./tdesktop ./tg_owt ./rust -C "$GITHUB_WORKSPACE" ./README.md ./LICENSE ./docs ./freebsd ./.github/workflows/build.yml \
-            | zstd -q -T0 -10 -o "out/telegram-desktop-$PKGVERSION-source.tar.zst"
-          (cd out && sha256sum -- * | tee SHA256SUMS && ls -lh)
+          freebsd/package.sh out
           df -h "$WORK"
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0

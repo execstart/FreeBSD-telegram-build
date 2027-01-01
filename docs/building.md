@@ -16,6 +16,8 @@ The [workflow](../.github/workflows/build.yml) cross-compiles on Linux, with the
 
 The package is attached to the run as an artifact, kept for 14 days. It is also published as a release only while `PUBLISH_RELEASES` in the workflow is `"true"`, and never twice for the same package version. A version that was already built is published from that build, without compiling again.
 
+The packaging is tried on an empty program before anything is compiled. GitHub's free cache keeps the compiled Telegram and every compiled file, so a build that is started again after a failure only does what is left.
+
 ## Telegram API ID
 
 Telegram asks every build that is given to others to use [an API ID of its own](https://core.telegram.org/api/obtaining_api_id). The workflow reads it from two repository secrets, under **Settings > Secrets and variables > Actions**:
