@@ -27,12 +27,17 @@ def main(program, root, *opened):
     if "FreeBSD" not in readelf("-h", program):
         sys.exit("::error::not a FreeBSD program")
 
+    # Where FreeBSD looks for libraries: its own folders, and those that packages register.
+    folders = ["/lib", "/usr/lib", "/usr/local/lib"]
+    for f in sorted(pathlib.Path(root, "usr/local/libdata/ldconfig").glob("*")):
+        folders += f.read_text().split()
+
     def find(lib):
-        return next((p for d in ("lib", "usr/lib", "usr/local/lib") if (p := pathlib.Path(root, d, lib)).exists()), None)
+        return next((p for d in folders if (p := pathlib.Path(root, d.lstrip("/"), lib)).exists()), None)
 
     libs = needed(program)
     missing = [lib for lib in [*libs, *opened] if find(lib) is None]
-    # A name that the program no longer mentions means that fdrive changed what it opens.
+    # A name that the program no longer mentions means that Telegram changed what it opens.
     unused = [lib for lib in opened if lib.encode() not in pathlib.Path(program).read_bytes()]
     have = set().union(*(symbols(p, False).keys() for lib in libs if (p := find(lib))))
     want = symbols(program, True)
