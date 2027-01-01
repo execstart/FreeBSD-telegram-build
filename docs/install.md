@@ -17,6 +17,8 @@ Then, as root, with a package from the [releases](../../../releases):
 pkg install ./telegram-desktop-<version>.pkg
 ```
 
+The first test build of 7.6.0 was run on FreeBSD 15 and works. Later packages are compiled automatically and are not run before they are published.
+
 The package has the same name as FreeBSD's own, so `pkg upgrade` replaces it once FreeBSD has a newer version. `pkg lock telegram-desktop` prevents that.
 
 The package version is Telegram's own, followed by a revision such as `_1` only when the same version had to be rebuilt.

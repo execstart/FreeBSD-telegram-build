@@ -2,3 +2,4 @@
 # A version that is not listed gets a package with exactly Telegram's own version. Raise the
 # revision to rebuild a version after a change here, so that pkg sees an upgrade.
 7.5.4 1
+7.6.0 1

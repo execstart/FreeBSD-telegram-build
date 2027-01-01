@@ -160,17 +160,19 @@ webrtc() {
 }
 
 telegram() {
-    # Without an ID of its own, a build uses the one that FreeBSD's port publishes. That is for
-    # trying the build only: the workflow does not release such a package.
-    [ "${API_ID:+set}" = "${API_HASH:+set}" ] || fail "only one of the secrets TDESKTOP_API_ID and TDESKTOP_API_HASH is set"
-    local id=${API_ID:-601761} hash=${API_HASH:-20a3432aab43f24bb4460fceac5ba38d}
-    [[ $id =~ ^[0-9]+$ && $hash =~ ^[0-9a-f]{32}$ ]] || fail "TDESKTOP_API_ID must be a number and TDESKTOP_API_HASH 32 characters of 0-9 and a-f"
+    "$here/check-api-id.sh"
+    local id=$API_ID hash=$API_HASH
     unset API_ID API_HASH
     logged configure-telegram "$cmake" -S "$src" -B "$WORK/build-telegram" -GNinja -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_TOOLCHAIN_FILE="$here/toolchain.cmake" -DCMAKE_INSTALL_PREFIX=/usr/local \
         -DTDESKTOP_API_ID="$id" -DTDESKTOP_API_HASH="$hash" -DQT_VERSION_MAJOR=6 -DLINUX=true \
         -DDESKTOP_APP_USE_PACKAGED=ON -DDESKTOP_APP_DISABLE_CRASH_REPORTS=ON -DDESKTOP_APP_DISABLE_QT_PLUGINS=ON \
         -DQSB_EXECUTABLE="$WORK/host-qt/bin/qsb" -DDESKTOP_APP_GIRSCANNER="$here/hosttools/g-ir-scanner"
+    local ninja=$WORK/build-telegram/build.ninja
+    if ! grep -qE -- "-DTDESKTOP_API_ID=$id( |\$)" "$ninja" || ! grep -qE -- "-DTDESKTOP_API_HASH=$hash( |\$)" "$ninja"; then
+        fail "Telegram's build did not take the API ID"
+    fi
+    echo "Telegram compiles with this repository's own API ID"
     logged telegram ninja -k 30 -C "$WORK/build-telegram"
     du -sh "$WORK/build-telegram"
     DESTDIR=$WORK/stage logged install-telegram "$cmake" --install "$WORK/build-telegram" --strip

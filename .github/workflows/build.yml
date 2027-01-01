@@ -5,8 +5,11 @@ name: FreeBSD package
 #
 # Once a day, a build starts if there is a stable release that was not built yet. A push that
 # changes freebsd/ or this file also builds, and so does Run workflow. The package is a workflow
-# artifact. It is published as a release only while PUBLISH_RELEASES below is "true" and the
-# repository has its own Telegram API ID in the secrets TDESKTOP_API_ID and TDESKTOP_API_HASH.
+# artifact. It is published as a release only while PUBLISH_RELEASES below is "true". If that
+# version was already built, the package of that build is published, without compiling again.
+#
+# Every build needs the repository's own Telegram API ID, in the secrets TDESKTOP_API_ID and
+# TDESKTOP_API_HASH.
 on:
   push:
     branches: [main]
@@ -47,11 +50,18 @@ jobs:
       artifact: ${{ steps.d.outputs.artifact }}
       build: ${{ steps.d.outputs.build }}
       publish: ${{ steps.d.outputs.publish }}
+      run: ${{ steps.d.outputs.run }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
           sparse-checkout: freebsd
+
+      - name: Check the Telegram API ID
+        env:
+          API_ID: ${{ secrets.TDESKTOP_API_ID }}
+          API_HASH: ${{ secrets.TDESKTOP_API_HASH }}
+        run: freebsd/check-api-id.sh
 
       - id: v
         env:
@@ -67,20 +77,21 @@ jobs:
           PKGVERSION: ${{ steps.v.outputs.pkgversion }}
           TAG: ${{ steps.v.outputs.tag }}
           NEWEST: ${{ steps.v.outputs.newest }}
-          OWN_ID: ${{ secrets.TDESKTOP_API_ID != '' && secrets.TDESKTOP_API_HASH != '' }}
         run: |
           artifact=telegram-desktop-$PKGVERSION-freebsd15-amd64
-          built=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$artifact&per_page=1" --jq '.total_count > 0')
+          artifacts="repos/$GITHUB_REPOSITORY/actions/artifacts?name=$artifact&per_page=100"
+          built=$(gh api "$artifacts" --jq '.total_count > 0')
           released=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq "any(.[]; .ref == \"refs/tags/$TAG\")")
-          publish=false; build=true
-          if [ "$PUBLISH_RELEASES" = true ] && [ "$released" = false ] && [ "$NEWEST" = true ] && [ "$GITHUB_REF" = refs/heads/main ]; then
-            if [ "$OWN_ID" = true ]; then publish=true; else
-              echo "::warning::not publishing: the secrets TDESKTOP_API_ID and TDESKTOP_API_HASH are not set"
-            fi
-          fi
-          if [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$publish" = false ] && { [ "$built" = true ] || [ "$released" = true ]; }; then build=false; fi
-          echo "$PKGVERSION: built=$built released=$released own API ID=$OWN_ID -> build=$build publish=$publish" | tee -a "$GITHUB_STEP_SUMMARY"
-          { echo "artifact=$artifact"; echo "build=$build"; echo "publish=$publish"; } >> "$GITHUB_OUTPUT"
+          publish=false; build=true; run=$GITHUB_RUN_ID
+          if [ "$PUBLISH_RELEASES" = true ] && [ "$released" = false ] && [ "$NEWEST" = true ] && [ "$GITHUB_REF" = refs/heads/main ]; then publish=true; fi
+          if [ "$publish" = true ]; then
+            # The newest earlier build of this version on main that passed, if its files are still there.
+            for id in $(gh api "$artifacts" --jq '.artifacts[] | select((.expired | not) and .workflow_run.head_branch == "main") | .workflow_run.id'); do
+              if [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id" --jq .conclusion)" = success ]; then build=false; run=$id; break; fi
+            done
+          elif [ "$GITHUB_EVENT_NAME" = schedule ] && { [ "$built" = true ] || [ "$released" = true ]; }; then build=false; fi
+          echo "$PKGVERSION: built=$built released=$released -> build=$build publish=$publish" | tee -a "$GITHUB_STEP_SUMMARY"
+          { echo "artifact=$artifact"; echo "build=$build"; echo "publish=$publish"; echo "run=$run"; } >> "$GITHUB_OUTPUT"
 
   build:
     needs: check
@@ -186,7 +197,7 @@ jobs:
           "$RUNNER_TEMP/pkg/src/pkg" info -d -l -F "out/telegram-desktop-$PKGVERSION.pkg"
           # The exact source and the build files, which the GPL asks to be offered with the package.
           tar -cf - --exclude=.git --transform "s|^\./|telegram-desktop-$PKGVERSION/|" \
-            -C "$WORK" ./tdesktop ./tg_owt ./rust -C "$GITHUB_WORKSPACE" ./README.md ./LICENSE ./freebsd ./.github/workflows/build.yml \
+            -C "$WORK" ./tdesktop ./tg_owt ./rust -C "$GITHUB_WORKSPACE" ./README.md ./LICENSE ./docs ./freebsd ./.github/workflows/build.yml \
             | zstd -q -T0 -10 -o "out/telegram-desktop-$PKGVERSION-source.tar.zst"
           (cd out && sha256sum -- * | tee SHA256SUMS && ls -lh)
           df -h "$WORK"
@@ -204,16 +215,20 @@ jobs:
 
   publish:
     needs: [check, build]
-    if: needs.check.outputs.publish == 'true'
+    # Also when the build was skipped, because an earlier one is published.
+    if: ${{ !failure() && !cancelled() && needs.check.outputs.publish == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write
+      actions: read # to get the package of an earlier build
     steps:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: ${{ needs.check.outputs.artifact }}
           path: out
+          run-id: ${{ needs.check.outputs.run }}
+          github-token: ${{ github.token }}
 
       - name: Publish the release
         env:
@@ -230,9 +245,9 @@ jobs:
           pkg install ./telegram-desktop-$PKGVERSION.pkg
           \`\`\`
 
-          It needs FreeBSD 15.1 or newer and the \`latest\` package repository: [how to set that up](https://github.com/$GITHUB_REPOSITORY/blob/main/README.md#install).
+          It needs FreeBSD 15.1 or newer and the \`latest\` package repository: [how to set that up](https://github.com/$GITHUB_REPOSITORY/blob/main/docs/install.md).
 
-          Interactive widgets in messages, automatic updates and crash reports are off. The package was compiled automatically from Telegram's own source with the FreeBSD port in this repository, and has not been run on FreeBSD before publishing. The source archive holds the exact source, under GPL-3.0 with the OpenSSL exception.
+          Interactive widgets in messages, automatic updates and crash reports are off. The package was compiled automatically from Telegram's own source with the patches in this repository. The first test build of 7.6.0 was run on FreeBSD 15 and works; this build was not run before publishing. The source archive holds the exact source, under GPL-3.0 with the OpenSSL exception.
           EOF
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "Telegram Desktop $PKGVERSION for FreeBSD 15" --notes-file notes.md out/*
