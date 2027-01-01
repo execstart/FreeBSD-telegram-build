@@ -1,0 +1,29 @@
+name: Check the 7.6.0 package
+# Temporary: runs the corrected check on the package of an earlier build, without compiling again.
+on:
+  push:
+    branches: [check-7.6.0]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: telegram-desktop-7.6.0-freebsd15-amd64
+          path: out
+          run-id: 53101852976
+          github-token: ${{ github.token }}
+      - run: |
+          (cd out && sha256sum -c SHA256SUMS)
+          freebsd/sysroot.py "$RUNNER_TEMP/sysroot" "$RUNNER_TEMP/deps"
+          cat "$RUNNER_TEMP"/sysroot/usr/local/libdata/ldconfig/* | sort -u
+          mkdir "$RUNNER_TEMP/pkg" && zstd -dc out/telegram-desktop-7.6.0.pkg | tar -xPf - --transform "s|^/|$RUNNER_TEMP/pkg/|"
+          find "$RUNNER_TEMP/pkg" -type f | sed "s|$RUNNER_TEMP/pkg||" | sort
+          freebsd/check-binary.py "$RUNNER_TEMP/pkg/usr/local/bin/Telegram" "$RUNNER_TEMP/sysroot" libwebkitgtk-6.0.so
